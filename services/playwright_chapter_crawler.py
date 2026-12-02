@@ -3,6 +3,7 @@
 import json
 import os
 import time
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from queue import Empty, Queue
 from typing import Iterable, Iterator
@@ -27,6 +28,10 @@ class _LxmlResponse:
         return self._root.xpath(query)
 
 
+class PaywallArtifactError(RuntimeError):
+    """A persistent preview/paywall page was returned for a chapter."""
+
+
 class PlaywrightChapterCrawler:
     """Fetch chapter pages inside the same authenticated browser session used for discovery."""
 
@@ -47,6 +52,7 @@ class PlaywrightChapterCrawler:
         self._owns_page = False
         self.download_tabs = max(1, min(4, int(download_tabs)))
         self.force_new_page = force_new_page
+        self.paywall_items: list[dict] = []
 
     def _ensure(self) -> None:
         if self._page is not None:
@@ -176,6 +182,11 @@ class PlaywrightChapterCrawler:
                 self.logger.log("chapter_fetch", "chapter_ok", {"url": url, "volume_index": vol_index, "chapter_index": ch_index, "nav_mode": nav_mode})
                 prev = item
                 yield chapter
+            except PaywallArtifactError as e:
+                self.paywall_items.append(dict(item))
+                self.logger.log("chapter_fetch", "verified_paywall_cutoff", {"url": url, "title": ch_title})
+                print(json.dumps({"type": "paywall", "chapter_url": url, "message": str(e)}, ensure_ascii=False), flush=True)
+                break
             except Exception as e:
                 error_count += 1
                 self.logger.log("chapter_fetch", "error", {"url": url, "error": str(e)})
@@ -191,6 +202,7 @@ class PlaywrightChapterCrawler:
         jobs: Queue[dict] = Queue()
         results: Queue[object] = Queue()
         worker_done = object()
+        paywall_found = threading.Event()
         for item in planned:
             jobs.put(item)
 
@@ -198,6 +210,8 @@ class PlaywrightChapterCrawler:
             tab_crawler = PlaywrightChapterCrawler(download_tabs=1, force_new_page=True)
             try:
                 while True:
+                    if paywall_found.is_set():
+                        break
                     try:
                         item = jobs.get_nowait()
                     except Empty:
@@ -206,6 +220,9 @@ class PlaywrightChapterCrawler:
                         chapter = next(tab_crawler.fetch_chapters([item], cleaner), None)
                         if chapter is not None:
                             results.put(chapter)
+                        if tab_crawler.paywall_items:
+                            paywall_found.set()
+                            results.put(("paywall", tab_crawler.paywall_items[0]))
                     except Exception as exc:
                         self.logger.log("chapter_fetch", "parallel_worker_error", {"error": f"{type(exc).__name__}: {exc}"})
                     finally:
@@ -222,6 +239,9 @@ class PlaywrightChapterCrawler:
                 if result is worker_done:
                     # Each worker posts a final sentinel once its tab has been closed.
                     completed_workers += 1
+                    continue
+                if isinstance(result, tuple) and result[0] == "paywall":
+                    self.paywall_items.append(result[1])
                     continue
                 yield result  # type: ignore[misc]
             for future in futures:
@@ -251,7 +271,7 @@ class PlaywrightChapterCrawler:
                         break
                 if preview_still_present:
                     self.logger.log("chapter_fetch", "preview_persisted_after_grace", {"url": url})
-                    raise RuntimeError(f"Unauthorized preview persisted at {url}")
+                    raise PaywallArtifactError(f"Unauthorized preview persisted at {url}")
                 self.logger.log("chapter_fetch", "preview_resolved_after_grace", {"url": url})
                 return
 

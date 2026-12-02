@@ -11,8 +11,8 @@ from export.service import ExportService
 from models.chapter import Chapter
 from models.metadata import SeriesMetadata
 from models.volume import Volume
-from pipelines.filesystem import FilesystemPipeline
 from services.playwright_chapter_crawler import PlaywrightChapterCrawler
+from services.chapter_filter import is_teaser_chapter_title
 from workspaces.epub_project import EpubWorkspaceProject
 from workspaces.manager import WorkspaceManager
 from workspaces.pipeline import EpubWorkspacePipeline
@@ -47,7 +47,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--selection", required=True, help="Path to selection JSON produced by GUI")
     ap.add_argument("--out-dir", default="", help="Output directory")
-    ap.add_argument("--format", choices=["epub", "pdf"], required=True, help="Export format")
+    ap.add_argument("--format", choices=["epub", "pdf", "txt"], required=True, help="Export format")
     ap.add_argument("--download-only", action="store_true", help="Cache missing chapters without exporting files")
     ap.add_argument("--download-tabs", type=int, choices=range(1, 5), default=1, help="Managed Chrome tabs used for chapter fetches (1-4)")
     args = ap.parse_args(argv)
@@ -65,7 +65,6 @@ def main(argv: list[str] | None = None) -> int:
     total = int(sel.get("total_chapters", len(items))) or len(items)
     _print_event({"type": "status", "message": f"Starting crawl of {total} chapter(s) with {args.download_tabs} download tab(s)..."})
 
-    filesystem_pipeline = FilesystemPipeline() if not args.download_only else None
     workspace_root, workspace_project = _resolve_workspace_project(sel)
 
     class _Shim:
@@ -74,8 +73,6 @@ def main(argv: list[str] | None = None) -> int:
         series_title = selection_series_title
         language = str(sel.get("language", "en") or "en")
 
-    if filesystem_pipeline is not None:
-        filesystem_pipeline.open_spider(_Shim())
     workspace_pipeline = None
     if workspace_root and workspace_project is not None:
         workspace_pipeline = EpubWorkspacePipeline()
@@ -169,8 +166,6 @@ def main(argv: list[str] | None = None) -> int:
     def process_chapter(ch: Chapter, *, fetched_from_site: bool) -> None:
         nonlocal current_volume_index, current_volume_title, current_volume_chapters, done
 
-        if filesystem_pipeline is not None:
-            filesystem_pipeline.process_item(ch, _Shim())
         if fetched_from_site and workspace_pipeline is not None:
             workspace_pipeline.process_item(ch, _Shim())
 
@@ -219,6 +214,19 @@ def main(argv: list[str] | None = None) -> int:
                         "message": f"Downloaded {fetched_count}/{fetch_total}: {ch.volume_title} / {ch.chapter_title}",
                     }
                 )
+
+            for blocked in crawler.paywall_items:
+                blocked_url = str(blocked.get("url") or "").strip()
+                blocked_title = str(blocked.get("chapter_title") or "")
+                if not blocked_url or not is_teaser_chapter_title(blocked_title):
+                    continue
+                try:
+                    hidden = WorkspaceManager().hide_verified_teaser_cutoff(str(sel.get("series_url") or ""), blocked_url)
+                    if hidden:
+                        _print_event({"type": "status", "message": f"Verified teaser paywall; hid {hidden} unavailable chapter(s)."})
+                except Exception as exc:
+                    _print_event({"type": "status", "message": f"Could not apply teaser cutoff: {type(exc).__name__}: {exc}"})
+                break
 
         for item in items:
             url = str(item.get("url") or "").strip()
