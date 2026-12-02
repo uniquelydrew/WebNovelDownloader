@@ -2,11 +2,13 @@
 
 from pathlib import Path
 
+from PySide6.QtCore import QTimer
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QComboBox,
     QFileDialog,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QMainWindow,
@@ -20,6 +22,7 @@ from PySide6.QtWidgets import (
 )
 
 from gui.adapters.tree_adapter import TreeAdapter
+from gui.chapter_inspection_dialog import ChapterInspectionDialog
 from gui.controllers.discovery_controller import DiscoveryController
 from gui.controllers.export_controller import ExportController
 from gui.controllers.selection_controller import SelectionController
@@ -43,8 +46,13 @@ class MainWindow(QMainWindow):
         self.preferences = self.preferences_service.load()
         self.preferences_dialog: PreferencesDialog | None = None
         self.workspace_task_worker: WorkspaceTaskWorker | None = None
+        self._active_task_label = ""
         self._window_actions: dict[str, QAction] = {}
         self._styled_widgets: dict[str, QWidget] = {}
+        self._tree_columns_initialized = False
+        self._tree_column_save_timer = QTimer(self)
+        self._tree_column_save_timer.setSingleShot(True)
+        self._tree_column_save_timer.timeout.connect(self._save_tree_column_widths)
 
         self._build_ui()
 
@@ -105,7 +113,7 @@ class MainWindow(QMainWindow):
         row2.addWidget(QLabel("Format:"))
         self.format_select = QComboBox()
         self.format_select.setObjectName("format_select")
-        self.format_select.addItems(["epub", "pdf"])
+        self.format_select.addItems(["epub", "pdf", "txt"])
         row2.addWidget(self.format_select)
 
         row2.addWidget(QLabel("Download Tabs:"))
@@ -146,16 +154,39 @@ class MainWindow(QMainWindow):
         row2.addWidget(self.download_btn)
         main.addLayout(row2)
 
+        selection_tools = QHBoxLayout()
+        selection_tools.addWidget(QLabel("Selection tools:"))
+        selection_tools.addStretch(1)
+        self.inspect_selection_btn = QPushButton("Inspect Selected Chapters")
+        self.inspect_selection_btn.setObjectName("inspect_selection_button")
+        self.inspect_selection_btn.setEnabled(False)
+        self.inspect_selection_btn.setToolTip("Detect download and content problems only in the checked chapters.")
+        self.inspect_selection_btn.clicked.connect(self._inspect_selected_chapters)
+        selection_tools.addWidget(self.inspect_selection_btn)
+        main.addLayout(selection_tools)
+
         self.tree = QTreeWidget()
         self.tree.setObjectName("chapters_tree")
         self.tree.setHeaderLabels(["Volumes / Chapters", "Status"])
+        header = self.tree.header()
+        header.setSectionResizeMode(QHeaderView.Interactive)
+        header.setStretchLastSection(False)
+        header.sectionResized.connect(self._schedule_tree_column_save)
         main.addWidget(self.tree, 2)
 
+        progress_row = QHBoxLayout()
         self.progress = QProgressBar()
         self.progress.setObjectName("progress_bar")
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
-        main.addWidget(self.progress)
+        progress_row.addWidget(self.progress, 1)
+        self.cancel_task_btn = QPushButton("Cancel Current Task")
+        self.cancel_task_btn.setObjectName("cancel_task_button")
+        self.cancel_task_btn.setEnabled(False)
+        self.cancel_task_btn.setToolTip("Stop the current repair, scan, discovery, download, or export operation.")
+        self.cancel_task_btn.clicked.connect(self._cancel_current_task)
+        progress_row.addWidget(self.cancel_task_btn)
+        main.addLayout(progress_row)
 
         self.log = QTextEdit()
         self.log.setObjectName("log_output")
@@ -164,6 +195,7 @@ class MainWindow(QMainWindow):
 
         root.setLayout(main)
         self.setCentralWidget(root)
+        QTimer.singleShot(0, self._restore_tree_column_widths)
 
     def _build_menu(self) -> None:
         file_menu = self.menuBar().addMenu("File")
@@ -202,6 +234,10 @@ class MainWindow(QMainWindow):
         act_check_downloads.triggered.connect(self._check_downloaded_chapters)
         file_menu.addAction(act_check_downloads)
 
+        act_cancel_task = QAction("Cancel Current Task", self)
+        act_cancel_task.triggered.connect(self._cancel_current_task)
+        file_menu.addAction(act_cancel_task)
+
         file_menu.addSeparator()
 
         act_exit = QAction("Exit", self)
@@ -215,14 +251,70 @@ class MainWindow(QMainWindow):
     def _append_log(self, msg: str) -> None:
         self.log.append(msg)
 
+    def _restore_tree_column_widths(self) -> None:
+        available_width = self.tree.viewport().width()
+        if available_width <= 0:
+            QTimer.singleShot(100, self._restore_tree_column_widths)
+            return
+
+        saved = self.preferences.chapter_tree_column_widths
+        if len(saved) == 2 and sum(saved) > 0:
+            saved_total = sum(saved)
+            widths = [
+                max(120, round(available_width * saved[0] / saved_total)),
+                max(90, round(available_width * saved[1] / saved_total)),
+            ]
+            widths[0] = max(120, available_width - widths[1])
+        else:
+            status_width = max(120, min(260, round(available_width * 0.24)))
+            widths = [max(220, available_width - status_width), status_width]
+
+        header = self.tree.header()
+        header.blockSignals(True)
+        try:
+            for index, width in enumerate(widths):
+                header.resizeSection(index, width)
+        finally:
+            header.blockSignals(False)
+        self._tree_columns_initialized = True
+
+    def _schedule_tree_column_save(self, _logical_index: int, _old_size: int, _new_size: int) -> None:
+        if self._tree_columns_initialized:
+            self._tree_column_save_timer.start(350)
+
+    def _save_tree_column_widths(self) -> None:
+        widths = [self.tree.columnWidth(index) for index in range(self.tree.columnCount())]
+        if len(widths) != 2 or any(width < 30 for width in widths):
+            return
+        if widths == self.preferences.chapter_tree_column_widths:
+            return
+        self.preferences.chapter_tree_column_widths = widths
+        try:
+            self.preferences_service.save(self.preferences)
+        except Exception as exc:
+            self._append_log(f"Could not save chapter column widths: {type(exc).__name__}: {exc}")
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if getattr(self, "_tree_columns_initialized", False):
+            QTimer.singleShot(0, self._restore_tree_column_widths)
+
+    def closeEvent(self, event) -> None:
+        if self._tree_column_save_timer.isActive():
+            self._tree_column_save_timer.stop()
+            self._save_tree_column_widths()
+        super().closeEvent(event)
+
     def _set_busy(self, busy: bool) -> None:
         self.load_btn.setEnabled(not busy)
         self.refresh_btn.setEnabled((not busy) and bool(self.series_payload))
         self.fix_titles_btn.setEnabled((not busy) and bool(self.series_payload) and self.workspace_controller.active_workspace_dir is not None)
         self.browser_btn.setEnabled(not busy)
         self.check_downloads_btn.setEnabled((not busy) and self.workspace_controller.active_workspace_dir is not None)
+        self.inspect_selection_btn.setEnabled((not busy) and self.workspace_controller.active_workspace_dir is not None and self.selection_controller.collect_export_payload().get("total_chapters", 0) > 0)
         self.download_btn.setEnabled((not busy) and bool(self.series_payload) and self.selection_controller.collect_export_payload().get("total_chapters", 0) > 0)
         self.download_tabs_select.setEnabled(not busy)
+        self.cancel_task_btn.setEnabled(busy)
         if busy:
             self.export_btn.setEnabled(False)
         else:
@@ -304,10 +396,12 @@ class MainWindow(QMainWindow):
             "dir_input": "Export Directory Input",
             "browse_button": "Browse Button",
             "check_downloads_button": "Check Downloads Button",
+            "inspect_selection_button": "Inspect Selection Button",
             "export_button": "Export Selected Button",
             "download_selected_button": "Download Selected Button",
             "chapters_tree": "Volumes / Chapters Tree",
             "progress_bar": "Progress Bar",
+            "cancel_task_button": "Cancel Current Task Button",
             "log_output": "Log Output",
         }
 
@@ -325,10 +419,12 @@ class MainWindow(QMainWindow):
             "dir_input": self.dir_input,
             "browse_button": self.browse_btn,
             "check_downloads_button": self.check_downloads_btn,
+            "inspect_selection_button": self.inspect_selection_btn,
             "export_button": self.export_btn,
             "download_selected_button": self.download_btn,
             "chapters_tree": self.tree,
             "progress_bar": self.progress,
+            "cancel_task_button": self.cancel_task_btn,
             "log_output": self.log,
         }
 
@@ -453,6 +549,7 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
 
+        self._active_task_label = "Discovery"
         self._set_busy(True)
         self.tree_adapter.clear()
         self.progress.setValue(0)
@@ -524,6 +621,7 @@ class MainWindow(QMainWindow):
             return
         if not self._launch_browser(url, show_dialog=False):
             return
+        self._active_task_label = "Latest-chapter check"
         self._set_busy(True)
         self.progress.setRange(0, 0)
         self._append_log(f"Checking the latest chapter frontier: {url}")
@@ -571,11 +669,15 @@ class MainWindow(QMainWindow):
         if not self.series_payload or self.workspace_controller.active_workspace_dir is None:
             QMessageBox.warning(self, "No Workspace", "Load or refresh a workspace first.")
             return
+        self._active_task_label = "Workspace repair"
         self._set_busy(True)
         self.progress.setRange(0, 0)
         self._append_log("Repairing comment metadata and checking cached downloads...")
         self.workspace_task_worker = WorkspaceTaskWorker(
-            lambda report_progress: self.workspace_controller.repair_active_workspace(on_progress=report_progress)
+            lambda report_progress, should_cancel: self.workspace_controller.repair_active_workspace(
+                on_progress=report_progress,
+                should_cancel=should_cancel,
+            )
         )
         self.workspace_task_worker.progress.connect(self._on_progress)
         self.workspace_task_worker.finished.connect(self._on_comment_repair_finished)
@@ -586,6 +688,9 @@ class MainWindow(QMainWindow):
         self._set_busy(False)
         self.progress.setRange(0, 100)
         if not ok:
+            if result == "Cancelled.":
+                self._append_log("Workspace repair cancelled.")
+                return
             message = f"Comment-metadata repair failed: {result}"
             self._append_log(message)
             QMessageBox.critical(self, "Repair Failed", message)
@@ -649,6 +754,7 @@ class MainWindow(QMainWindow):
             return
         self.progress.setRange(0, len(chapters))
         self.progress.setValue(0)
+        self._active_task_label = "Problem-chapter download"
         self._set_busy(True)
         self._append_log(f"Re-downloading {len(chapters)} chapter(s) flagged by workspace repair.")
         self.export_controller.start_download(
@@ -689,6 +795,7 @@ class MainWindow(QMainWindow):
         payload = self.selection_controller.collect_export_payload()
         self.export_btn.setEnabled(bool(self.series_payload) and has_dir and payload.get("total_chapters", 0) > 0)
         self.check_downloads_btn.setEnabled(self.workspace_controller.active_workspace_dir is not None)
+        self.inspect_selection_btn.setEnabled(self.workspace_controller.active_workspace_dir is not None and payload.get("total_chapters", 0) > 0)
         self.download_btn.setEnabled(bool(self.series_payload) and payload.get("total_chapters", 0) > 0)
 
     def _populate_tree(self, payload: dict) -> None:
@@ -699,21 +806,70 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "No Workspace", "Load or refresh a workspace first.")
             return
 
+        self._active_task_label = "Download check"
         self._set_busy(True)
         self.progress.setRange(0, 0)
         self._append_log("Checking cached downloads...")
         self.workspace_task_worker = WorkspaceTaskWorker(
-            lambda report_progress: self.workspace_controller.scan_active_workspace_downloads(on_progress=report_progress)
+            lambda report_progress, should_cancel: self.workspace_controller.scan_active_workspace_downloads(
+                on_progress=report_progress,
+                should_cancel=should_cancel,
+            )
         )
         self.workspace_task_worker.progress.connect(self._on_progress)
         self.workspace_task_worker.finished.connect(self._on_download_check_finished)
         self.workspace_task_worker.start()
+
+    def _inspect_selected_chapters(self) -> None:
+        selection = self.selection_controller.collect_export_payload()
+        chapters = list(selection.get("chapters") or [])
+        if not chapters:
+            QMessageBox.warning(self, "No Chapters Selected", "Check one or more chapters before inspecting them.")
+            return
+        if self.workspace_controller.active_workspace_dir is None:
+            QMessageBox.warning(self, "No Workspace", "Load or refresh a workspace first.")
+            return
+        self._active_task_label = "Selection inspection"
+        self._set_busy(True)
+        self.progress.setRange(0, max(1, len(chapters)))
+        self.progress.setValue(0)
+        self._append_log(f"Inspecting {len(chapters)} selected chapter(s)...")
+        self.workspace_task_worker = WorkspaceTaskWorker(
+            lambda report_progress, should_cancel: self.workspace_controller.inspect_selected_chapters(
+                chapters,
+                on_progress=report_progress,
+                should_cancel=should_cancel,
+            )
+        )
+        self.workspace_task_worker.progress.connect(self._on_progress)
+        self.workspace_task_worker.finished.connect(self._on_selection_inspection_finished)
+        self.workspace_task_worker.start()
+
+    def _on_selection_inspection_finished(self, ok: bool, result: object) -> None:
+        self.workspace_task_worker = None
+        self._set_busy(False)
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        if not ok or not isinstance(result, dict):
+            if result == "Cancelled.":
+                self._append_log("Selection inspection cancelled.")
+                return
+            message = f"Selection inspection failed: {result}"
+            self._append_log(message)
+            QMessageBox.critical(self, "Inspection Failed", message)
+            return
+        issues = list(result.get("issues") or [])
+        self._append_log(f"Selection inspection complete: {len(issues)} issue(s) found across {int(result.get('selected') or 0)} chapter(s).")
+        ChapterInspectionDialog(result, self._download_issue_chapters, self).exec()
 
     def _on_download_check_finished(self, ok: bool, result: object) -> None:
         self.workspace_task_worker = None
         self._set_busy(False)
         self.progress.setRange(0, 100)
         if not ok:
+            if result == "Cancelled.":
+                self._append_log("Download check cancelled.")
+                return
             message = f"Download scan failed: {result}"
             self._append_log(message)
             QMessageBox.critical(self, "Scan Failed", message)
@@ -769,6 +925,7 @@ class MainWindow(QMainWindow):
         self._append_log(f"Export starting: {selection['total_chapters']} chapter(s), format={fmt}, out={out_dir}")
         self.progress.setRange(0, selection["total_chapters"])
         self.progress.setValue(0)
+        self._active_task_label = "Export"
         self._set_busy(True)
 
         payload = {
@@ -799,6 +956,7 @@ class MainWindow(QMainWindow):
         self._save_workspace_selection()
         self.progress.setRange(0, selection["total_chapters"])
         self.progress.setValue(0)
+        self._active_task_label = "Chapter download"
         self._set_busy(True)
         payload = {
             "series_title": selection["series_title"],
@@ -830,7 +988,10 @@ class MainWindow(QMainWindow):
 
     def _on_finished(self, ok: bool, msg: str) -> None:
         self._set_busy(False)
+        self._reload_active_workspace_tree()
         self._append_log(msg)
+        if msg == "Cancelled.":
+            return
         if ok:
             QMessageBox.information(self, "Done", msg)
         else:
@@ -838,15 +999,44 @@ class MainWindow(QMainWindow):
 
     def _on_download_finished(self, ok: bool, msg: str) -> None:
         self._set_busy(False)
-        if self.series_payload:
-            self._populate_tree(self.series_payload)
-            try:
-                saved_selection = self.workspace_controller.load_saved_selection(self.series_payload)
-                self.selection_controller.apply_saved_selection(saved_selection)
-            except Exception:
-                pass
+        self._reload_active_workspace_tree()
         self._append_log(msg)
+        if msg == "Cancelled.":
+            return
         if ok:
             QMessageBox.information(self, "Download Complete", msg)
         else:
             QMessageBox.critical(self, "Download Failed", msg)
+
+    def _reload_active_workspace_tree(self) -> None:
+        if not self.series_payload:
+            return
+        series_url = str(self.series_payload.get("series_url") or "").strip()
+        if not series_url:
+            return
+        try:
+            _workspace, tree, _workspace_dir = self.workspace_controller.try_load_by_url(series_url)
+            self.series_payload = tree
+            self._populate_tree(tree)
+            self.selection_controller.apply_saved_selection(self.workspace_controller.load_saved_selection(tree))
+        except Exception as exc:
+            self._append_log(f"Workspace tree refresh failed: {type(exc).__name__}: {exc}")
+
+    def _cancel_current_task(self) -> None:
+        """Request cancellation without enabling a competing operation prematurely."""
+        cancelled = False
+        if self.workspace_task_worker is not None and self.workspace_task_worker.isRunning():
+            self.workspace_task_worker.cancel()
+            cancelled = True
+        if self.export_controller.cancel():
+            cancelled = True
+        if self.discovery_controller.discovery_proc is not None:
+            self.discovery_controller.cancel()
+            cancelled = True
+            self.progress.setRange(0, 100)
+            self.progress.setValue(0)
+            self._set_busy(False)
+        if cancelled:
+            self.cancel_task_btn.setEnabled(False)
+            label = self._active_task_label or "Current task"
+            self._append_log(f"Cancellation requested for {label.lower()}.")

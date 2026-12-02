@@ -3,6 +3,7 @@ from pathlib import Path
 from export.bundle import VolumeExportBundle
 from export.epub_exporter import EPUBExporter
 from export.pdf_exporter import PDFExporter
+from export.text_exporter import TextExporter
 
 def _sanitize_filename(s: str) -> str:
     bad = '<>:"/\\|?*'
@@ -24,6 +25,8 @@ class ExportService:
             EPUBExporter().export(bundle, str(path))
         elif fmt == "pdf":
             PDFExporter().export(bundle, str(path))
+        elif fmt == "txt":
+            TextExporter().export(bundle, str(path))
         else:
             raise ValueError(f"Unsupported format: {fmt}")
 

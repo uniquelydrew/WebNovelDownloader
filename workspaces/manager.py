@@ -14,6 +14,7 @@ from typing import Any, Optional
 from urllib.parse import urlparse
 
 from utils.preferences import PreferencesService
+from services.chapter_filter import is_teaser_chapter_title
 
 
 class WorkspaceError(Exception):
@@ -335,6 +336,58 @@ class WorkspaceManager:
         }
         ws["last_updated"] = _utc_iso()
         _atomic_write_json(paths.workspace_json, ws)
+
+    def hide_verified_teaser_cutoff(self, series_url: str, cutoff_url: str) -> int:
+        """Hide an access-restricted teaser and every later chapter.
+
+        The cutoff is trusted only when the crawler has already confirmed a
+        persistent paywall artifact for its URL.  Title metadata alone is not
+        sufficient because the site uses teaser labels before a user signs in.
+        """
+        paths = self.paths_for(series_url)
+        tree = _read_json(paths.tree_json, default={"schema": 1, "volumes": []})
+        volumes = list(tree.get("volumes") or []) if isinstance(tree, dict) else []
+        found = False
+        removed_urls: set[str] = set()
+        retained_volumes: list[dict] = []
+
+        for volume in volumes:
+            if not isinstance(volume, dict):
+                continue
+            retained_chapters: list[dict] = []
+            for chapter in volume.get("chapters") or []:
+                if not isinstance(chapter, dict):
+                    continue
+                url = str(chapter.get("url") or "").strip()
+                if url == cutoff_url:
+                    if not is_teaser_chapter_title(chapter.get("title")):
+                        return 0
+                    found = True
+                if found:
+                    if url:
+                        removed_urls.add(url)
+                    continue
+                retained_chapters.append(chapter)
+            if retained_chapters:
+                retained_volumes.append({**volume, "chapters": retained_chapters})
+
+        if not found:
+            return 0
+
+        tree["volumes"] = retained_volumes
+        _atomic_write_json(paths.tree_json, tree)
+        ws = _read_json(paths.workspace_json, default={})
+        selection = ws.get("selection") or {}
+        ws["selection"] = {
+            "selected_volume_indices": [],
+            "selected_chapter_urls": [
+                url for url in (selection.get("selected_chapter_urls") or []) if str(url) not in removed_urls
+            ],
+        }
+        ws["access_cutoff"] = {"url": cutoff_url, "reason": "verified_teaser_paywall", "hidden_chapters": len(removed_urls), "updated": _utc_iso()}
+        ws["last_updated"] = _utc_iso()
+        _atomic_write_json(paths.workspace_json, ws)
+        return len(removed_urls)
 
     # ----- discovery-compatible helpers (handle-bound) -----
 

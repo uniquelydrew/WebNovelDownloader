@@ -138,8 +138,14 @@ class TreeAdapter:
             vitem = root.child(i)
             vdata = vitem.data(0, Qt.UserRole) or {}
             vi = int(vdata.get("volume_index") or 0)
-            if vitem.checkState(0) == Qt.Checked:
+            volume_state = vitem.checkState(0)
+            if volume_state == Qt.Checked:
                 selected_volume_indices.add(vi)
+                continue
+            # A volume's visible state is authoritative.  Do not serialize
+            # checked descendants below an unchecked volume: those can be
+            # stale after restoring or changing a tree selection.
+            if volume_state != Qt.PartiallyChecked:
                 continue
             for j in range(vitem.childCount()):
                 citem = vitem.child(j)
@@ -161,14 +167,23 @@ class TreeAdapter:
         if root is None:
             return {"series_title": None, "chapters": [], "total_chapters": 0}
 
-        def walk(node: QTreeWidgetItem) -> None:
-            data = node.data(0, Qt.UserRole) or {}
-            if data.get("type") == "chapter" and node.checkState(0) == Qt.Checked:
-                chapters.append(data)
-            for i in range(node.childCount()):
-                walk(node.child(i))
+        # Scope a job from the visible volume state rather than recursively
+        # gathering every checked descendant.  This prevents stale child
+        # checkmarks below an unchecked volume from silently expanding a
+        # one-volume action to the whole workspace.
+        for i in range(root.childCount()):
+            vitem = root.child(i)
+            volume_state = vitem.checkState(0)
+            if volume_state == Qt.Unchecked:
+                continue
 
-        walk(root)
+            for j in range(vitem.childCount()):
+                citem = vitem.child(j)
+                if volume_state != Qt.Checked and citem.checkState(0) != Qt.Checked:
+                    continue
+                data = citem.data(0, Qt.UserRole) or {}
+                if data.get("type") == "chapter":
+                    chapters.append(data)
         return {
             "series_title": root.text(0),
             "chapters": chapters,

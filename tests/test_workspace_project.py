@@ -6,7 +6,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from workspaces.epub_project import EpubWorkspaceProject
+from workspaces.epub_project import EpubWorkspaceProject, WorkspaceTaskCancelled
 from gui.controllers.workspace_controller import WorkspaceController
 from workspaces.manager import WorkspaceManager
 
@@ -198,3 +198,68 @@ class WorkspaceProjectTests(unittest.TestCase):
             self.assertEqual(report["scanned"], 1)
             self.assertEqual((report["chapters"], report["paragraphs"]), (1, 2))
             self.assertEqual(repaired.text, "First paragraph.\nSecond paragraph.")
+
+    def test_selected_inspection_tracks_missing_and_incomplete_chapters(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = WorkspaceManager(workspace_root=Path(tmp) / "workspaces")
+            url = "https://example.test/series/demo"
+            paths = mgr.ensure(url, "Demo Series")
+            project = EpubWorkspaceProject(paths.root)
+            project.write_chapter(
+                series_title="Demo Series", language="en", volume_index=1, volume_title="Volume 1",
+                volume_chapter_index=1, global_index=1, chapter_title_raw="Chapter 1", url="https://example.test/ch1",
+                text="Too short",
+            )
+
+            report = project.inspect_selected_chapters([
+                {"chapter_title": "Chapter 1", "url": "https://example.test/ch1"},
+                {"chapter_title": "Chapter 2", "url": "https://example.test/ch2"},
+            ])
+
+            self.assertEqual(report["selected"], 2)
+            self.assertEqual(report["scanned"], 1)
+            self.assertEqual({issue["type"] for issue in report["issues"]}, {"too_short", "not_downloaded"})
+            workspace, _tree = mgr.load(url)
+            self.assertEqual(workspace["chapter_inspection"]["issue_count"], 2)
+            self.assertEqual(len(workspace["chapter_inspection"]["open_issues"]), 2)
+
+    def test_selected_inspection_honors_cancellation_before_scanning(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = WorkspaceManager(workspace_root=Path(tmp) / "workspaces")
+            paths = mgr.ensure("https://example.test/series/demo", "Demo Series")
+            project = EpubWorkspaceProject(paths.root)
+
+            with self.assertRaises(WorkspaceTaskCancelled):
+                project.inspect_selected_chapters(
+                    [{"chapter_title": "Chapter 1", "url": "https://example.test/ch1"}],
+                    should_cancel=lambda: True,
+                )
+
+    def test_verified_teaser_cutoff_hides_that_chapter_and_later_ones(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = WorkspaceManager(workspace_root=Path(tmp) / "workspaces")
+            url = "https://example.test/series/demo"
+            paths = mgr.ensure(url, "Demo Series")
+            paths.tree_json.write_text(
+                '{"schema": 1, "series_url": "https://example.test/series/demo", "volumes": [{"title": "Volume 1", "chapters": [{"title": "Chapter 1", "url": "https://example.test/ch1"}, {"title": "Chapter 2 Teaser", "url": "https://example.test/ch2"}]}]}',
+                encoding="utf-8",
+            )
+
+            hidden = mgr.hide_verified_teaser_cutoff(url, "https://example.test/ch2")
+            _workspace, tree = mgr.load(url)
+
+            self.assertEqual(hidden, 1)
+            self.assertEqual([chapter["url"] for chapter in tree["volumes"][0]["chapters"]], ["https://example.test/ch1"])
+
+    def test_non_teaser_paywall_does_not_hide_chapters(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = WorkspaceManager(workspace_root=Path(tmp) / "workspaces")
+            url = "https://example.test/series/demo"
+            paths = mgr.ensure(url, "Demo Series")
+            paths.tree_json.write_text(
+                '{"schema": 1, "series_url": "https://example.test/series/demo", "volumes": [{"title": "Volume 1", "chapters": [{"title": "Chapter 1", "url": "https://example.test/ch1"}]}]}',
+                encoding="utf-8",
+            )
+
+            self.assertEqual(mgr.hide_verified_teaser_cutoff(url, "https://example.test/ch1"), 0)
+            self.assertIn("Chapter 1", paths.tree_json.read_text(encoding="utf-8"))

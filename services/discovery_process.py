@@ -85,3 +85,12 @@ class DiscoveryProcess:
                 self.parent_conn.close()
             except Exception:
                 pass
+
+    def terminate(self) -> None:
+        if self.process.is_alive():
+            self.process.terminate()
+        self.process.join(timeout=1)
+        try:
+            self.parent_conn.close()
+        except Exception:
+            pass

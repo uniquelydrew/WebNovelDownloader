@@ -4,6 +4,7 @@ from copy import deepcopy
 from typing import Any
 
 
+
 class DiscoveryService:
     """Compatibility wrapper around the active Playwright discovery implementation.
 

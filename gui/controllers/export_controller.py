@@ -42,3 +42,9 @@ class ExportController:
         self.worker.log.connect(on_log)
         self.worker.finished.connect(on_finished)
         self.worker.start()
+
+    def cancel(self) -> bool:
+        if self.worker is None or not self.worker.isRunning():
+            return False
+        self.worker.cancel()
+        return True

@@ -23,6 +23,7 @@ class AppPreferences:
     workspace_root: str | None = None
     widget_colors_enabled: bool = False
     widget_colors: dict[str, WidgetColorPreference] = field(default_factory=dict)
+    chapter_tree_column_widths: list[int] = field(default_factory=list)
 
 
 def _normalize_color(value: Any) -> str | None:
@@ -66,10 +67,21 @@ class PreferencesService:
                 if background or foreground:
                     colors[key] = WidgetColorPreference(background=background, foreground=foreground)
 
+        widths: list[int] = []
+        raw_widths = raw.get("chapter_tree_column_widths")
+        if isinstance(raw_widths, list) and len(raw_widths) == 2:
+            try:
+                candidate = [int(value) for value in raw_widths]
+                if all(30 <= value <= 10000 for value in candidate):
+                    widths = candidate
+            except (TypeError, ValueError):
+                pass
+
         return AppPreferences(
             workspace_root=workspace_root,
             widget_colors_enabled=bool(raw.get("widget_colors_enabled")),
             widget_colors=colors,
+            chapter_tree_column_widths=widths,
         )
 
     def save(self, preferences: AppPreferences) -> None:

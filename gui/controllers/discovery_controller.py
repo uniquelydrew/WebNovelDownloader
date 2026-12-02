@@ -54,7 +54,7 @@ class DiscoveryController(QObject):
             self.discovery_timer = None
         if self.discovery_proc is not None:
             try:
-                self.discovery_proc.join(timeout=0.1)
+                self.discovery_proc.terminate()
             except Exception:
                 pass
             self.discovery_proc = None

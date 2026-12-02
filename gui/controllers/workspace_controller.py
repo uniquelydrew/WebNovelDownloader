@@ -48,21 +48,34 @@ class WorkspaceController:
         self.active_workspace_dir = paths.root
         return merged, added, paths.root
 
-    def clean_active_chapter_content(self, *, on_progress: Callable[[int, int, str], None] | None = None) -> dict[str, int]:
+    def clean_active_chapter_content(
+        self,
+        *,
+        on_progress: Callable[[int, int, str], None] | None = None,
+        should_cancel: Callable[[], bool] | None = None,
+    ) -> dict[str, int]:
         if self.active_workspace_dir is None:
             raise RuntimeError("No workspace is currently open.")
         project = EpubWorkspaceProject(self.active_workspace_dir)
-        return project.repair_comment_metadata(on_progress=on_progress)
+        return project.repair_comment_metadata(on_progress=on_progress, should_cancel=should_cancel)
 
-    def repair_active_workspace(self, *, on_progress: Callable[[int, int, str], None] | None = None) -> dict:
+    def repair_active_workspace(
+        self,
+        *,
+        on_progress: Callable[[int, int, str], None] | None = None,
+        should_cancel: Callable[[], bool] | None = None,
+    ) -> dict:
         """Repair known markup damage, then identify cached chapters needing a fresh download."""
         if self.active_workspace_dir is None:
             raise RuntimeError("No workspace is currently open.")
         project = EpubWorkspaceProject(self.active_workspace_dir)
-        repair = project.repair_comment_metadata(on_progress=on_progress)
+        repair = project.repair_comment_metadata(on_progress=on_progress, should_cancel=should_cancel)
+        if should_cancel is not None and should_cancel():
+            from workspaces.epub_project import WorkspaceTaskCancelled
+            raise WorkspaceTaskCancelled()
         if on_progress is not None:
             on_progress(0, 0, "Checking cached chapters for paywall artifacts and incomplete downloads...")
-        download_check = project.scan_downloaded_chapters(on_progress=on_progress)
+        download_check = project.scan_downloaded_chapters(on_progress=on_progress, should_cancel=should_cancel)
         return {"comment_metadata": repair, "download_check": download_check}
 
     def load_saved_selection(self, payload: dict) -> dict:
@@ -89,13 +102,41 @@ class WorkspaceController:
         *,
         min_chars: int = 500,
         on_progress: Callable[[int, int, str], None] | None = None,
+        should_cancel: Callable[[], bool] | None = None,
     ) -> dict:
         if self.active_workspace_dir is None:
             raise RuntimeError("No workspace is currently open.")
         project = EpubWorkspaceProject(self.active_workspace_dir)
-        return project.scan_downloaded_chapters(min_chars=min_chars, on_progress=on_progress)
+        return project.scan_downloaded_chapters(
+            min_chars=min_chars,
+            on_progress=on_progress,
+            should_cancel=should_cancel,
+        )
+
+    def inspect_selected_chapters(
+        self,
+        chapters: list[dict],
+        *,
+        min_chars: int = 500,
+        on_progress: Callable[[int, int, str], None] | None = None,
+        should_cancel: Callable[[], bool] | None = None,
+    ) -> dict:
+        if self.active_workspace_dir is None:
+            raise RuntimeError("No workspace is currently open.")
+        return EpubWorkspaceProject(self.active_workspace_dir).inspect_selected_chapters(
+            chapters,
+            min_chars=min_chars,
+            on_progress=on_progress,
+            should_cancel=should_cancel,
+        )
 
     def active_downloaded_urls(self) -> set[str]:
         if self.active_workspace_dir is None:
             return set()
         return EpubWorkspaceProject(self.active_workspace_dir).downloaded_chapter_urls()
+
+    def hide_verified_teaser_cutoff(self, payload: dict, cutoff_url: str) -> int:
+        series_url = str(payload.get("series_url") or "").strip()
+        if not series_url:
+            return 0
+        return self.ws_mgr.hide_verified_teaser_cutoff(series_url, cutoff_url)

@@ -15,6 +15,10 @@ from models.chapter import Chapter
 from workspaces.manager import _atomic_write_json, _read_json, _utc_iso
 
 
+class WorkspaceTaskCancelled(Exception):
+    """Signals that a long-running local workspace operation was cancelled."""
+
+
 def _xml_escape(s: str) -> str:
     import html
     return html.escape(s or "", quote=True)
@@ -454,6 +458,7 @@ class EpubWorkspaceProject:
         sample_stride: int = 50,
         probe_paragraphs: int = 5,
         on_progress: Callable[[int, int, str], None] | None = None,
+        should_cancel: Callable[[], bool] | None = None,
     ) -> dict[str, int]:
         """Find and repair the recent range containing flattened comment badges."""
         from lxml import etree
@@ -473,6 +478,8 @@ class EpubWorkspaceProject:
         start_index = None
 
         def report(done: int, total: int, message: str) -> None:
+            if should_cancel is not None and should_cancel():
+                raise WorkspaceTaskCancelled()
             if on_progress is not None:
                 on_progress(done, total, message)
 
@@ -493,6 +500,8 @@ class EpubWorkspaceProject:
             return any(_TRAILING_COMMENT_COUNT_RE.search("".join(paragraph.itertext())) for paragraph in paragraphs)
 
         for index in range(len(chapters) - 1, -1, -sample_stride):
+            if should_cancel is not None and should_cancel():
+                raise WorkspaceTaskCancelled()
             sampled += 1
             report(sampled, max(1, (len(chapters) + sample_stride - 1) // sample_stride), "Checking recent chapters for comment metadata...")
             if has_metadata(chapters[index]):
@@ -508,6 +517,8 @@ class EpubWorkspaceProject:
         scanned = 0
         repair_candidates = chapters[start_index:]
         for repair_index, rec in enumerate(repair_candidates, start=1):
+            if should_cancel is not None and should_cancel():
+                raise WorkspaceTaskCancelled()
             path = chapter_path(rec)
             if path is None:
                 continue
@@ -545,6 +556,7 @@ class EpubWorkspaceProject:
         *,
         min_chars: int = 500,
         on_progress: Callable[[int, int, str], None] | None = None,
+        should_cancel: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         ws = self._load_ws()
         chapters = list(ws.get("chapters") or [])
@@ -553,6 +565,8 @@ class EpubWorkspaceProject:
 
         downloaded_total = sum(1 for rec in chapters if rec.get("downloaded"))
         for rec in chapters:
+            if should_cancel is not None and should_cancel():
+                raise WorkspaceTaskCancelled()
             if not rec.get("downloaded"):
                 continue
             scanned += 1
@@ -596,6 +610,99 @@ class EpubWorkspaceProject:
             "issue_count": len(issues),
             "ok": len(issues) == 0,
         }
+
+    def inspect_selected_chapters(
+        self,
+        selected_chapters: list[dict[str, Any]],
+        *,
+        min_chars: int = 500,
+        on_progress: Callable[[int, int, str], None] | None = None,
+        should_cancel: Callable[[], bool] | None = None,
+    ) -> dict[str, Any]:
+        """Inspect the user's current selection and retain its current issue state.
+
+        Unlike the workspace-wide download scan, a selection can include chapters
+        that have never been downloaded.  Those are actionable issues too: the UI
+        can send just that set back through the downloader.
+        """
+        ws = self._load_ws()
+        requested: dict[str, dict[str, Any]] = {}
+        for chapter in selected_chapters:
+            if not isinstance(chapter, dict):
+                continue
+            url = str(chapter.get("url") or "").strip()
+            if url:
+                requested[url] = dict(chapter)
+
+        by_url = ws.get("chapters_by_url") or {}
+        records = list(ws.get("chapters") or [])
+        issues: list[dict[str, Any]] = []
+        scanned = 0
+        total = len(requested)
+
+        for position, (url, selection) in enumerate(requested.items(), start=1):
+            if should_cancel is not None and should_cancel():
+                raise WorkspaceTaskCancelled()
+            if on_progress is not None:
+                on_progress(position, max(1, total), f"Inspecting selection: {position}/{total} chapter(s)")
+
+            title = str(selection.get("chapter_title") or selection.get("title") or "Untitled Chapter").strip()
+            record_index = by_url.get(url)
+            try:
+                record = records[int(record_index)] if record_index is not None else None
+            except (TypeError, ValueError, IndexError):
+                record = None
+
+            if not isinstance(record, dict) or not record.get("downloaded"):
+                issues.append({"type": "not_downloaded", "title": title, "url": url})
+                continue
+
+            scanned += 1
+            rel_file = str(record.get("file") or "").strip()
+            abs_file = self.epub_root / rel_file if rel_file else None
+            title = str(record.get("chapter_title") or record.get("chapter_title_raw") or title).strip()
+            if abs_file is None or not abs_file.exists():
+                issues.append({"type": "missing_file", "title": title, "url": url, "file": rel_file})
+                continue
+
+            text = self._extract_text_from_xhtml(abs_file)
+            char_count = len(text.strip())
+            if char_count < int(min_chars):
+                issues.append({"type": "too_short", "title": title, "url": url, "file": rel_file, "chars": char_count})
+            if self._contains_paywall_artifact(text):
+                issues.append({"type": "paywall_artifact", "title": title, "url": url, "file": rel_file})
+
+        previous = ws.get("chapter_inspection") or {}
+        previous_urls = {str(url) for url in (previous.get("selected_urls") or []) if str(url)}
+        previous_open = {
+            (str(issue.get("type") or ""), str(issue.get("url") or ""))
+            for issue in (previous.get("open_issues") or [])
+            if isinstance(issue, dict)
+        }
+        current_open = {(str(issue.get("type") or ""), str(issue.get("url") or "")) for issue in issues}
+        # A different selection is a separate inspection context, not evidence
+        # that an issue from a prior selection has been remediated.
+        resolved = len(previous_open - current_open) if previous_urls == set(requested) else 0
+        report = {
+            "selected": total,
+            "selected_urls": sorted(requested),
+            "scanned": scanned,
+            "issues": issues,
+            "issue_count": len(issues),
+            "ok": len(issues) == 0,
+            "resolved_since_last_inspection": resolved,
+        }
+        ws["chapter_inspection"] = {
+            "last_run": _utc_iso(),
+            "selected": total,
+            "selected_urls": sorted(requested),
+            "scanned": scanned,
+            "issue_count": len(issues),
+            "resolved_since_last_inspection": resolved,
+            "open_issues": issues,
+        }
+        self._save_ws(ws)
+        return report
 
     def finalize_and_repair(
         self,
