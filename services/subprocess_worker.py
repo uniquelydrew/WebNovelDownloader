@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import tempfile
+import threading
 
 from PySide6.QtCore import QThread, Signal
 
@@ -16,11 +17,22 @@ class SubprocessCrawlWorker(QThread):
     log = Signal(str)
     finished = Signal(bool, str)
 
-    def __init__(self, selection_payload: dict, out_dir: str, fmt: str):
+    def __init__(self, selection_payload: dict, out_dir: str, fmt: str, *, download_only: bool = False):
         super().__init__()
         self.selection_payload = selection_payload
         self.out_dir = out_dir
         self.fmt = fmt
+        self.download_only = download_only
+        self.download_tabs = max(1, min(4, int(selection_payload.get("download_tabs") or 1)))
+        self._cancel_requested = threading.Event()
+        self._process: subprocess.Popen | None = None
+
+    def cancel(self) -> None:
+        """Stop the crawl subprocess instead of waiting for remaining chapters."""
+        self._cancel_requested.set()
+        proc = self._process
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
 
     def run(self):
         selection_path: str | None = None
@@ -33,6 +45,9 @@ class SubprocessCrawlWorker(QThread):
             return
 
         try:
+            if self._cancel_requested.is_set():
+                self.finished.emit(False, "Cancelled.")
+                return
             self.status.emit("Launching crawl subprocess...")
             cmd = [
                 *build_crawl_command(),
@@ -42,7 +57,11 @@ class SubprocessCrawlWorker(QThread):
                 self.out_dir,
                 "--format",
                 self.fmt,
+                "--download-tabs",
+                str(self.download_tabs),
             ]
+            if self.download_only:
+                cmd.append("--download-only")
 
             proc = subprocess.Popen(
                 cmd,
@@ -54,9 +73,14 @@ class SubprocessCrawlWorker(QThread):
                 universal_newlines=True,
                 env=os.environ.copy(),
             )
+            self._process = proc
 
             assert proc.stdout is not None
             for line in proc.stdout:
+                if self._cancel_requested.is_set():
+                    if proc.poll() is None:
+                        proc.terminate()
+                    break
                 line = line.rstrip("\n")
                 if not line:
                     continue
@@ -81,11 +105,15 @@ class SubprocessCrawlWorker(QThread):
                     self.log.emit(line)
 
             rc = proc.wait()
+            if self._cancel_requested.is_set():
+                self.finished.emit(False, "Cancelled.")
+                return
             if rc == 0:
                 self.finished.emit(True, "Completed.")
             else:
                 self.finished.emit(False, f"Subprocess exited with code {rc}")
         finally:
+            self._process = None
             if selection_path:
                 try:
                     os.unlink(selection_path)

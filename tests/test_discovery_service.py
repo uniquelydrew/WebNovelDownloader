@@ -39,3 +39,26 @@ class DiscoveryServiceTests(unittest.TestCase):
     def test_normalize_payload_rejects_non_dict(self):
         with self.assertRaises(TypeError):
             DiscoveryService.normalize_payload(["bad"])  # type: ignore[arg-type]
+
+    def test_normalize_payload_keeps_teaser_chapters_until_access_is_verified(self):
+        payload = DiscoveryService.normalize_payload(
+            {
+                "series_title": "Example Series",
+                "volumes": [
+                    {
+                        "title": "Volume 1",
+                        "chapters": [
+                            {"title": "Chapter 10", "url": "https://example.test/ch-10"},
+                            {"title": "Chapter 11 - Teaser", "url": "https://example.test/ch-11"},
+                        ],
+                    },
+                    {"title": "Volume 2", "chapters": [{"title": "Teaser", "url": "https://example.test/ch-12"}]},
+                ],
+            }
+        )
+
+        self.assertEqual(len(payload["volumes"]), 2)
+        self.assertEqual(
+            [chapter["title"] for chapter in payload["volumes"][0]["chapters"]],
+            ["Chapter 10", "Chapter 11 - Teaser"],
+        )
